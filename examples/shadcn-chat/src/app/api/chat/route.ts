@@ -1,45 +1,11 @@
-import { readFileSync } from "fs";
-import { NextRequest } from "next/server";
+import shadcnLibraryConfig from "@/generated/library-spec.json";
+import { envOr, requiredEnv } from "@/lib/env";
+import { shadcnPromptOptions } from "@/lib/shadcn-genui/metadata";
+import { artifactTool, generateSystemPrompt } from "@openuidev/thesys-server";
 import OpenAI from "openai";
-import type { ChatCompletionMessageParam } from "openai/resources/chat/completions.mjs";
-import { join } from "path";
+import type { ResponseInputItem } from "openai/resources/responses/responses";
 
-const systemPrompt = readFileSync(join(process.cwd(), "src/generated/system-prompt.txt"), "utf-8");
-
-const conversationLog: Array<{ role: string; content: string }> = [];
-
-/* eslint-disable @typescript-eslint/no-explicit-any */
-function extractText(msg: any): string {
-  const content = msg?.content;
-  if (typeof content === "string") {
-    try {
-      const parsed = JSON.parse(content);
-      if (parsed?.parts)
-        return parsed.parts
-          .filter((p: any) => p.type === "text")
-          .map((p: any) => p.text)
-          .join("");
-    } catch {
-      /* plain string */
-    }
-    return content;
-  }
-  if (Array.isArray(content))
-    return content
-      .filter((p: any) => p.type === "text")
-      .map((p: any) => p.text)
-      .join("");
-  if (Array.isArray(msg?.parts))
-    return msg.parts
-      .filter((p: any) => p.type === "text")
-      .map((p: any) => p.text)
-      .join("");
-  if (typeof msg?.text === "string") return msg.text;
-  return JSON.stringify(msg);
-}
-/* eslint-enable @typescript-eslint/no-explicit-any */
-
-// ── Tool implementations ──
+// ── Function tool implementations (kept from the pre-cloud shadcn route) ──
 
 function getWeather({ location }: { location: string }): Promise<string> {
   return new Promise((resolve) => {
@@ -131,245 +97,192 @@ function searchWeb({ query }: { query: string }): Promise<string> {
   });
 }
 
-// ── Tool definitions ──
-
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const tools: any[] = [
+const functionRegistry: Record<string, (args: any) => Promise<string>> = {
+  get_weather: getWeather,
+  get_stock_price: getStockPrice,
+  search_web: searchWeb,
+};
+
+// Responses-API function tool shape (flat — not the chat-completions nesting).
+const functionTools = [
   {
     type: "function",
-    function: {
-      name: "get_weather",
-      description: "Get current weather for a location.",
-      parameters: {
-        type: "object",
-        properties: { location: { type: "string", description: "City name" } },
-        required: ["location"],
-      },
-      function: getWeather,
-      parse: JSON.parse,
+    name: "get_weather",
+    description: "Get current weather for a location.",
+    parameters: {
+      type: "object",
+      properties: { location: { type: "string", description: "City name" } },
+      required: ["location"],
     },
   },
   {
     type: "function",
-    function: {
-      name: "get_stock_price",
-      description: "Get stock price for a ticker symbol.",
-      parameters: {
-        type: "object",
-        properties: { symbol: { type: "string", description: "Ticker symbol, e.g. AAPL" } },
-        required: ["symbol"],
-      },
-      function: getStockPrice,
-      parse: JSON.parse,
+    name: "get_stock_price",
+    description: "Get stock price for a ticker symbol.",
+    parameters: {
+      type: "object",
+      properties: { symbol: { type: "string", description: "Ticker symbol, e.g. AAPL" } },
+      required: ["symbol"],
     },
   },
   {
     type: "function",
-    function: {
-      name: "search_web",
-      description: "Search the web for information.",
-      parameters: {
-        type: "object",
-        properties: { query: { type: "string", description: "Search query" } },
-        required: ["query"],
-      },
-      function: searchWeb,
-      parse: JSON.parse,
+    name: "search_web",
+    description: "Search the web for information.",
+    parameters: {
+      type: "object",
+      properties: { query: { type: "string", description: "Search query" } },
+      required: ["query"],
     },
   },
 ];
 
-// ── SSE helpers ──
+// ── Tool-calling loop ──
 
-function sseToolCallStart(
-  encoder: TextEncoder,
-  tc: { id: string; function: { name: string } },
-  index: number,
-) {
-  return encoder.encode(
-    `data: ${JSON.stringify({
-      id: `chatcmpl-tc-${tc.id}`,
-      object: "chat.completion.chunk",
-      choices: [
-        {
-          index: 0,
-          delta: {
-            tool_calls: [
-              {
-                index,
-                id: tc.id,
-                type: "function",
-                function: { name: tc.function.name, arguments: "" },
-              },
-            ],
-          },
-          finish_reason: null,
-        },
-      ],
-    })}\n\n`,
+interface PendingFunctionCall {
+  call_id: string;
+  name: string;
+  arguments: string;
+}
+
+/** Run every requested function and build the follow-up input items. */
+async function executeFunctionCalls(calls: PendingFunctionCall[]): Promise<ResponseInputItem[]> {
+  return Promise.all(
+    calls.map(async (call): Promise<ResponseInputItem> => {
+      let output: string;
+      try {
+        const impl = functionRegistry[call.name];
+        output = impl
+          ? await impl(JSON.parse(call.arguments || "{}"))
+          : JSON.stringify({ error: `Unknown tool: ${call.name}` });
+      } catch (err) {
+        output = JSON.stringify({
+          error: err instanceof Error ? err.message : "tool execution failed",
+        });
+      }
+      return { type: "function_call_output", call_id: call.call_id, output };
+    }),
   );
 }
 
-function sseToolCallArgs(
-  encoder: TextEncoder,
-  tc: { id: string; function: { arguments: string } },
-  result: string,
-  index: number,
-) {
-  let enrichedArgs: string;
-  try {
-    enrichedArgs = JSON.stringify({
-      _request: JSON.parse(tc.function.arguments),
-      _response: JSON.parse(result),
-    });
-  } catch {
-    enrichedArgs = tc.function.arguments;
+// The model rarely needs more than a couple of rounds; the cap only guards
+// against a runaway request-tool-request cycle.
+const MAX_TOOL_ROUNDS = 5;
+
+export async function POST(req: Request) {
+  const { threadId, input } = (await req.json()) as {
+    threadId?: string;
+    input?: ResponseInputItem[];
+  };
+
+  if (!threadId) {
+    return Response.json(
+      { error: { message: "threadId is required — create the conversation first" } },
+      { status: 400 },
+    );
   }
-  return encoder.encode(
-    `data: ${JSON.stringify({
-      id: `chatcmpl-tc-${tc.id}-args`,
-      object: "chat.completion.chunk",
-      choices: [
-        {
-          index: 0,
-          delta: { tool_calls: [{ index, function: { arguments: enrichedArgs } }] },
-          finish_reason: null,
-        },
-      ],
-    })}\n\n`,
-  );
-}
-
-// ── Route handler ──
-
-export async function POST(req: NextRequest) {
-  const { messages } = await req.json();
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const lastUserMsg = (messages as any[]).filter((m: any) => m.role === "user").pop();
-  if (lastUserMsg) conversationLog.push({ role: "user", content: extractText(lastUserMsg) });
+  if (!Array.isArray(input) || input.length === 0) {
+    return Response.json(
+      { error: { message: "input must be a non-empty ResponseInputItem[]" } },
+      { status: 400 },
+    );
+  }
 
   const client = new OpenAI({
-    apiKey: process.env.OPENAI_API_KEY,
+    baseURL: "https://api.thesys.dev/v1/embed",
+    apiKey: requiredEnv("THESYS_API_KEY"),
   });
-  const MODEL = "gpt-5.5";
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const cleanMessages = (messages as any[])
-    .filter((m) => m.role !== "tool")
-    .map((m) => {
-      if (m.role === "assistant" && m.tool_calls?.length) {
-        // Strip tool_calls (runTools re-runs the agentic loop server-side)
-        // but preserve content so prior replies remain in context.
-        const { tool_calls: _tc, ...rest } = m; // eslint-disable-line @typescript-eslint/no-unused-vars
-        return rest;
-      }
-      return m;
-    });
+  const createRound = (roundInput: ResponseInputItem[]) =>
+    client.responses.create(
+      {
+        model: envOr("OPENUI_MODEL", "google/gemini-3.5-flash-free"),
+        conversation: threadId,
+        input: roundInput,
+        stream: true,
+        store: true,
+        tools: [
+          artifactTool({ artifacts: ["slides", "report"] }),
+          { type: "web_search" },
+          { type: "image_search" },
+          ...functionTools,
+        ],
+        instructions: generateSystemPrompt({
+          library: shadcnLibraryConfig,
+          promptOptions: shadcnPromptOptions,
+        }),
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      } as any,
+      { signal: req.signal },
+    ) as Promise<unknown> as Promise<AsyncIterable<Record<string, unknown>>>;
 
-  const chatMessages: ChatCompletionMessageParam[] = [
-    { role: "system", content: systemPrompt },
-    ...cleanMessages,
-  ];
+  // First round outside the stream so upstream request errors stay HTTP errors.
+  let stream: AsyncIterable<Record<string, unknown>>;
+  try {
+    stream = await createRound(input);
+  } catch (err) {
+    const e = err as { status?: number; error?: unknown; message?: string };
+    return Response.json(
+      { error: e.error ?? { message: e.message ?? "upstream error" } },
+      { status: e.status ?? 502 },
+    );
+  }
 
   const encoder = new TextEncoder();
-  let controllerClosed = false;
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const send = (event: unknown) =>
+        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
 
-  const readable = new ReadableStream({
-    start(controller) {
-      const enqueue = (data: Uint8Array) => {
-        if (controllerClosed) return;
-        try {
-          controller.enqueue(data);
-        } catch {
-          /* already closed */
+      // Forward every event to the client and collect the round's function
+      // calls (completed `function_call` output items).
+      const pumpRound = async (roundStream: AsyncIterable<Record<string, unknown>>) => {
+        const calls: PendingFunctionCall[] = [];
+        for await (const event of roundStream) {
+          send(event);
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const e = event as any;
+          if (e?.type === "response.output_item.done" && e.item?.type === "function_call") {
+            calls.push({
+              call_id: e.item.call_id,
+              name: e.item.name,
+              arguments: e.item.arguments ?? "",
+            });
+          }
         }
+        return calls;
       };
-      const close = () => {
-        if (controllerClosed) return;
-        controllerClosed = true;
-        try {
-          controller.close();
-        } catch {
-          /* already closed */
+
+      try {
+        let calls = await pumpRound(stream);
+
+        // Tool-calling loop: execute the requested functions, feed the results
+        // back into the same stored conversation, and stream the next response.
+        // Repeats until a round completes without function calls.
+        for (let round = 0; calls.length > 0; round++) {
+          if (round >= MAX_TOOL_ROUNDS) {
+            send({
+              type: "error",
+              message: `Tool loop exceeded ${MAX_TOOL_ROUNDS} rounds — aborting.`,
+            });
+            break;
+          }
+          const outputs = await executeFunctionCalls(calls);
+          calls = await pumpRound(await createRound(outputs));
         }
-      };
-
-      let fullResponse = "";
-      const pendingCalls: Array<{ id: string; name: string; arguments: string }> = [];
-      let callIdx = 0;
-      let resultIdx = 0;
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const runner = (client.chat.completions as any).runTools({
-        model: MODEL,
-        messages: chatMessages,
-        tools,
-        stream: true,
-      });
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      runner.on("functionToolCall", (fc: any) => {
-        const id = `tc-${callIdx}`;
-        pendingCalls.push({ id, name: fc.name, arguments: fc.arguments });
-        enqueue(sseToolCallStart(encoder, { id, function: { name: fc.name } }, callIdx));
-        callIdx++;
-      });
-
-      runner.on("functionToolCallResult", (result: string) => {
-        const tc = pendingCalls[resultIdx];
-        if (tc) {
-          enqueue(
-            sseToolCallArgs(
-              encoder,
-              { id: tc.id, function: { arguments: tc.arguments } },
-              result,
-              resultIdx,
-            ),
-          );
-        }
-        resultIdx++;
-      });
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      runner.on("chunk", (chunk: any) => {
-        const choice = chunk.choices?.[0];
-        const delta = choice?.delta;
-        if (!delta) return;
-        if (delta.content) {
-          fullResponse += delta.content;
-          enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-        }
-        if (choice?.finish_reason === "stop") {
-          enqueue(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
-        }
-      });
-
-      runner.on("end", () => {
-        conversationLog.push({ role: "assistant", content: fullResponse });
-        console.info(
-          "[OpenUI Lang] Conversation:\n",
-          JSON.stringify(
-            conversationLog.map((m) => ({ ...m, content: m.content.replace(/\n/g, " ") })),
-            null,
-            2,
-          ),
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        controller.enqueue(
+          encoder.encode(`data: ${JSON.stringify({ type: "error", message })}\n\n`),
         );
-        enqueue(encoder.encode("data: [DONE]\n\n"));
-        close();
-      });
-
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      runner.on("error", (err: any) => {
-        const msg = err instanceof Error ? err.message : "Stream error";
-        console.error("Chat route error:", msg);
-        enqueue(encoder.encode(`data: ${JSON.stringify({ error: msg })}\n\n`));
-        close();
-      });
+      } finally {
+        controller.close();
+      }
     },
   });
 
-  return new Response(readable, {
+  return new Response(body, {
     headers: {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache, no-transform",
