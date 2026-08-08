@@ -189,6 +189,10 @@ export const createChatStore = (configRef: React.RefObject<CreateChatStoreConfig
               set((s) => ({
                 messages: s.messages.map((m) => (m.id === msg.id ? msg : m)),
               })),
+            replaceMessageId: (previousId, serverId) =>
+              set((s) => ({
+                messages: s.messages.map((m) => (m.id === previousId ? { ...m, id: serverId } : m)),
+              })),
             // A tool's args have closed (TOOL_CALL_END) → it is now executing.
             markToolExecuting: (id) =>
               set((s) =>
@@ -231,6 +235,12 @@ export const createChatStore = (configRef: React.RefObject<CreateChatStoreConfig
         set((s) => ({
           messages: s.messages.map((m) => (m.id === message.id ? message : m)),
         }));
+        const threadId = get().selectedThreadId;
+        if (threadId !== null) {
+          threadStorage
+            .updateMessage?.(threadId, message)
+            .catch((e) => set(() => ({ threadError: e })));
+        }
       },
 
       setMessages: (messages: Message[]) => {
